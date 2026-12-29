@@ -1,0 +1,863 @@
+# AISTVM: bounded Windows development/debug session, not persistent hosting.
+# GitHub-hosted jobs have a maximum lifetime of 360 minutes. No renew/re-dispatch loop.
+# Tailscale MSI docs: https://tailscale.com/docs/install/windows/msi
+# The Windows version is chosen at dispatch time (workflow_dispatch input
+# "windows_version"); only GitHub-hosted labels that are still supported
+# are offered. RDP audio redirection is enabled below so sound plays on
+# the client (phone) speakers instead of staying silent on the runner.
+name: AISTVM Windows development session
+run-name: "AISTVM Windows | ${{ inputs.rdp_username || 'aistuser' }}"
+on:
+  workflow_dispatch:
+    inputs:
+      rdp_username:
+        description: "Tên tài khoản Windows (bot truyền theo cấu hình RDP_USERNAME)"
+        required: false
+        default: "aistuser"
+        type: string
+      windows_version:
+        description: "Windows Server 2022 - không cài Microsoft Store và Smooth"
+        required: true
+        default: "windows-2022"
+        type: choice
+        options:
+          - windows-2022
+      telegram_user_id:
+        description: "ID người dùng Telegram - bot truyền, chỉ để đối chiếu log"
+        required: false
+        default: "0"
+        type: string
+      duration_minutes:
+        description: "Thời lượng phiên (phút) - bot truyền theo lựa chọn của người dùng"
+        required: false
+        default: "360"
+        type: choice
+        options:
+          - "60"
+          - "120"
+          - "180"
+          - "240"
+          - "360"
+permissions:
+  contents: write
+  actions: write
+concurrency:
+  group: aistvm-windows-session
+  cancel-in-progress: false
+jobs:
+  windows-session:
+    name: Windows development/debug
+    runs-on: "${{ inputs.windows_version || 'windows-2022' }}"
+    timeout-minutes: 360
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      # Bot gửi đúng tên tài khoản mà nó hiển thị cho người dùng.
+      AISTVM_USERNAME: "${{ inputs.rdp_username || 'aistuser' }}"
+      AISTVM_DURATION_MINUTES: "${{ inputs.duration_minutes || '360' }}"
+      # Muốn đổi hình nền thì thay link ảnh .jpg ở đây
+      AISTVM_MONITOR_PORT: "8787"
+      AISTVM_WALLPAPER_URL: "https://www.windowslatest.com/wp-content/uploads/2024/05/Bloom-wallpaper-Light.jpg"
+      # Tag phải được gắn sẵn trên Tailscale auth key dùng cho runner.
+      # Key tag:vm cho phép ACL `tag:client -> tag:vm:3389` áp dụng cho máy này.
+      AISTVM_TAILSCALE_TAGS: "tag:vm"
+    steps:
+      - name: Establish hard job deadline
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Reserve one minute for cleanup before the session deadline.
+          $deadline = [DateTimeOffset]::UtcNow.AddMinutes([int]$env:AISTVM_DURATION_MINUTES - 1)
+          "AISTVM_JOB_DEADLINE=$($deadline.ToString('o'))" >> $env:GITHUB_ENV
+      - name: Check out monitor agent
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Configure private RDP and Tailscale
+        id: prepare
+        timeout-minutes: 8
+        env:
+          AISTVM_RDP_PASSWORD: ${{ secrets.AISTVM_RDP_PASSWORD }}
+          TAILSCALE_AUTH_KEY: ${{ secrets.AISTVM_TAILSCALE_AUTH_KEY }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Do not print CLI output, environment variables, secure strings or keys.
+          $stage = 'starting'
+          try {
+            $stage = 'validating input'
+            $username = $env:AISTVM_USERNAME
+            $reserved = @('administrator','admin','guest','defaultaccount','wdagutilityaccount','runneradmin','system')
+            if ($username -cnotmatch '^[A-Za-z][A-Za-z0-9_-]{2,19}$' -or $reserved -contains $username.ToLowerInvariant()) {
+              throw 'Invalid or reserved Windows username.'
+            }
+            $password = $env:AISTVM_RDP_PASSWORD
+            # Báo rõ hỏng ở điều kiện nào (không in mật khẩu): lần trước chỉ có
+            # câu "không đạt policy" nên không biết là secret rỗng hay sai ký tự.
+            $problems = @()
+            if (-not $password) { $problems += 'secret AISTVM_RDP_PASSWORD rỗng hoặc chưa được tạo' }
+            if ($password -and $password.Length -lt 12) { $problems += "ngắn quá ($($password.Length) ký tự)" }
+            if ($password -and $password.Length -gt 127) { $problems += 'dài quá 127 ký tự' }
+            if ($password -cmatch '[\x00-\x1f\x7f]') { $problems += 'có ký tự điều khiển' }
+            if ($password -and $password -cnotmatch '[A-Z]') { $problems += 'thiếu chữ hoa' }
+            if ($password -and $password -cnotmatch '[a-z]') { $problems += 'thiếu chữ thường' }
+            if ($password -and $password -cnotmatch '[0-9]') { $problems += 'thiếu chữ số' }
+            if ($password -and $password -cnotmatch '[^A-Za-z0-9]') { $problems += 'thiếu ký tự đặc biệt' }
+            if ($password -and $password.ToLowerInvariant().Contains($username.ToLowerInvariant())) {
+              $problems += "chứa tên tài khoản ($username)"
+            }
+            if ($problems) {
+              throw "RDP password không hợp lệ: $($problems -join '; ')"
+            }
+            if ($env:TAILSCALE_AUTH_KEY -cnotmatch '^tskey-auth-[A-Za-z0-9_-]{10,}$') {
+              throw 'A Tailscale auth key is required, not an OAuth client secret.'
+            }
+            if (Get-LocalUser -Name $username -ErrorAction SilentlyContinue) {
+              throw 'Refusing to modify an existing Windows user.'
+            }
+            # Disable all built-in RDP allow rules using invariant rule IDs, not localized groups.
+            $stage = 'starting firewall service'
+            # Some images boot with the firewall service stopped; NetSecurity writes
+            # then fail with "service not running". Start it defensively first.
+            foreach ($serviceName in @('BFE','mpssvc')) {
+              $service = Get-Service -Name $serviceName -ErrorAction SilentlyContinue
+              if ($service -and $service.Status -ne 'Running') {
+                Set-Service -Name $serviceName -StartupType Automatic -ErrorAction SilentlyContinue
+                Start-Service -Name $serviceName -ErrorAction SilentlyContinue
+              }
+            }
+            $stage = 'enabling firewall profiles'
+            Set-NetFirewallProfile -Profile Domain,Private,Public -Enabled True -DefaultInboundAction Block
+            $stage = 'disabling built-in RDP rules'
+            Get-NetFirewallRule -Name 'RemoteDesktop*' -ErrorAction SilentlyContinue | Disable-NetFirewallRule
+            $stage = 'allowing Tailscale RDP'
+            New-NetFirewallRule -Name 'AISTVM-RDP-Tailscale' -DisplayName 'AISTVM RDP Tailscale only' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 3389 -RemoteAddress '100.64.0.0/10' -Profile Any | Out-Null
+            $stage = 'allowing Tailscale monitor'
+            New-NetFirewallRule -Name 'AISTVM-Monitor-Tailscale' -DisplayName 'AISTVM system monitor Tailscale only' -Direction Inbound -Action Allow -Protocol TCP -LocalPort $env:AISTVM_MONITOR_PORT -RemoteAddress '100.64.0.0/10' -Profile Any | Out-Null
+            # Public RDP stays blocked by the default-deny inbound policy above
+            # plus the tailnet-only allow rule. Do not add address-range block
+            # rules: Windows Firewall rejects ranges that include 0.0.0.0 or
+            # 255.255.255.255 with "One or more of the address prefixes is invalid."
+            $stage = 'verifying public RDP is blocked'
+            $inboundDefault = @(Get-NetFirewallProfile -Profile Domain,Private,Public |
+              Select-Object -ExpandProperty DefaultInboundAction -Unique)
+            if ($inboundDefault.Count -ne 1 -or [string]$inboundDefault[0] -ne 'Block') {
+              throw 'Firewall default inbound action is not Block.'
+            }
+            $rdpRules = @(Get-NetFirewallRule -Name 'RemoteDesktop*' -ErrorAction SilentlyContinue)
+            if ($rdpRules | Where-Object { [string]$_.Enabled -eq 'True' }) {
+              throw 'Built-in Remote Desktop allow rules are still enabled.'
+            }
+            $stage = 'creating Windows user'
+            $securePassword = ConvertTo-SecureString $password -AsPlainText -Force
+            New-LocalUser -Name $username -Password $securePassword -Description 'AISTVM development session' -AccountExpires ([DateTime]::UtcNow.AddMinutes(360)) -PasswordNeverExpires | Out-Null
+            Enable-LocalUser -Name $username
+            # Mark only the newly-created user so cleanup never removes a pre-existing account.
+            "AISTVM_CREATED_USER=$username" >> $env:GITHUB_ENV
+            $password = $null
+            $securePassword = $null
+            $stage = 'granting RDP and administrator group membership'
+            # The session owner controls their own disposable machine. Add the
+            # account to Users, Remote Desktop Users and Administrators so
+            # Windows never asks for a second administrator's password (a
+            # standard user was rejected at the UAC prompt, which looked like a
+            # wrong password).
+            foreach ($sid in @('S-1-5-32-545','S-1-5-32-555','S-1-5-32-544')) {
+              $group = Get-LocalGroup -SID ([System.Security.Principal.SecurityIdentifier]::new($sid))
+              Add-LocalGroupMember -Group $group -Member $username
+            }
+            # Keep NLA and TLS for RDP, but make in-session elevation silent for
+            # this administrator instead of prompting for credentials. The
+            # machine is single-user and destroyed when the job ends.
+            $stage = 'relaxing UAC for the disposable session'
+            $uac = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
+            Set-ItemProperty -Path $uac -Name 'ConsentPromptBehaviorAdmin' -Value 0 -Type DWord
+            Set-ItemProperty -Path $uac -Name 'PromptOnSecureDesktop' -Value 0 -Type DWord
+            Set-ItemProperty -Path $uac -Name 'EnableInstallerDetection' -Value 0 -Type DWord
+            Set-ItemProperty -Path $uac -Name 'FilterAdministratorToken' -Value 0 -Type DWord
+            Set-ItemProperty -Path $uac -Name 'LocalAccountTokenFilterPolicy' -Value 1 -Type DWord
+            # Require NLA and TLS.
+            $stage = 'enabling Remote Desktop'
+            $ts = 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server'
+            Set-ItemProperty -Path $ts -Name fDenyTSConnections -Value 0 -Type DWord
+            # A policy value wins over the SYSTEM key. Windows Server 2022 ships
+            # with the policy key present, so clear it too or RDP stays denied
+            # even though the SYSTEM value is 0.
+            $tsPolicy = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'
+            if (-not (Test-Path $tsPolicy)) { New-Item -Path $tsPolicy -Force | Out-Null }
+            Set-ItemProperty -Path $tsPolicy -Name fDenyTSConnections -Value 0 -Type DWord
+            $rdp = 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp'
+            # Some images ship the listener disabled; fEnableWinStation=1 is what
+            # makes TermService bind TCP 3389. fLogonDisabled must stay 0 or the
+            # listener rejects every logon.
+            Set-ItemProperty -Path $rdp -Name fEnableWinStation -Value 1 -Type DWord
+            Set-ItemProperty -Path $rdp -Name fLogonDisabled -Value 0 -Type DWord
+            Set-ItemProperty -Path $rdp -Name UserAuthentication -Value 1
+            Set-ItemProperty -Path $rdp -Name SecurityLayer -Value 2
+            Set-ItemProperty -Path $rdp -Name MinEncryptionLevel -Value 3
+            # Giảm trễ: cho phép RDP qua UDP (chỉ trong Tailscale) và nâng giới hạn FPS
+            New-NetFirewallRule -Name 'AISTVM-RDP-UDP' -DisplayName 'AISTVM RDP UDP Tailscale only' -Direction Inbound -Action Allow -Protocol UDP -LocalPort 3389 -RemoteAddress '100.64.0.0/10' -Profile Any | Out-Null
+            Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations' -Name DWMFRAMEINTERVAL -Value 15 -Type DWord
+            Set-Service -Name TermService -StartupType Manual
+            # Start-Service is a no-op on a running service, so restart it to
+            # recreate the listener with the values above.
+            if ((Get-Service -Name TermService).Status -eq 'Running') {
+              Stop-Service -Name TermService -Force
+            }
+            Start-Service -Name TermService
+            # Stopping TermService also stops its dependents; bring them back so
+            # the session has device redirection and per-session configuration.
+            foreach ($name in @('SessionEnv','UmRdpService')) {
+              $service = Get-Service -Name $name -ErrorAction SilentlyContinue
+              if ($service -and $service.Status -ne 'Running') {
+                Start-Service -Name $name -ErrorAction SilentlyContinue
+              }
+            }
+            # --- RDP audio redirection: play remote sound on the phone ---
+            # Windows Server 2022 ships with Windows Audio (AudioSrv) set to
+            # Manual and stopped, so a fresh session has no playback device
+            # ("No audio devices are installed") and stays silent. Switch the
+            # audio stack to Automatic + Running, allow audio redirection in
+            # policy and on the listener, then restart the audio services so
+            # the redirected "Remote Audio" endpoint exists at next logon.
+            # Harmless on Server 2025 / Windows 11 ARM (already Automatic).
+            $stage = 'enabling RDP audio redirection'
+            foreach ($audioService in @('AudioEndpointBuilder','AudioSrv','UmRdpService','SessionEnv')) {
+              $audioSvc = Get-Service -Name $audioService -ErrorAction SilentlyContinue
+              if ($audioSvc) {
+                # UmRdpService is Manual by design (started per session); it
+                # must only never be Disabled. Everything else: Automatic.
+                $audioStartType = if ($audioService -eq 'UmRdpService') { 'Manual' } else { 'Automatic' }
+                Set-Service -Name $audioService -StartupType $audioStartType -ErrorAction SilentlyContinue
+                if ($audioSvc.Status -ne 'Running') {
+                  Start-Service -Name $audioService -ErrorAction SilentlyContinue
+                }
+              }
+            }
+            # The policy key wins over the listener key, so set both.
+            # Playback ("Allow audio and video playback redirection" =
+            # Enabled) is the legacy value name fDisableCam=0 in
+            # TerminalServer.admx; recording/microphone is
+            # fDisableAudioCapture=0. The listener also reads
+            # fDisableAudioPlayback / fDisableAudioCapture.
+            foreach ($policyValue in @('fDisableCam','fDisableAudioCapture')) {
+              Set-ItemProperty -Path $tsPolicy -Name $policyValue -Value 0 -Type DWord
+            }
+            foreach ($listenerValue in @('fDisableAudioPlayback','fDisableAudioCapture')) {
+              Set-ItemProperty -Path $rdp -Name $listenerValue -Value 0 -Type DWord
+            }
+            # Restart the audio stack so the redirected endpoint is built
+            # for the next logon; a hiccup here is logged, not fatal, as
+            # long as the verification below passes.
+            foreach ($audioService in @('AudioSrv','AudioEndpointBuilder')) {
+              try {
+                $audioSvc = Get-Service -Name $audioService -ErrorAction SilentlyContinue
+                if ($audioSvc -and $audioSvc.Status -eq 'Running') {
+                  Restart-Service -Name $audioService -Force -ErrorAction Stop
+                } elseif ($audioSvc) {
+                  Start-Service -Name $audioService -ErrorAction Stop
+                }
+              } catch {
+                Write-Host "Audio service $audioService restart skipped: $($_.Exception.Message)"
+              }
+            }
+            # Re-assert the redirector services after the TermService
+            # restart above (stopping TermService stops its dependents).
+            foreach ($name in @('UmRdpService','SessionEnv')) {
+              $service = Get-Service -Name $name -ErrorAction SilentlyContinue
+              if ($service -and $service.Status -ne 'Running') {
+                Start-Service -Name $name -ErrorAction SilentlyContinue
+              }
+            }
+            if ((Get-Service -Name AudioSrv -ErrorAction SilentlyContinue).Status -ne 'Running') {
+              throw 'Windows Audio service (AudioSrv) is not Running; RDP audio redirection has no playback device.'
+            }
+            if ((Get-ItemProperty -Path $ts -Name fDenyTSConnections).fDenyTSConnections -ne 0) {
+              throw 'RDP is still denied by the Terminal Server key.'
+            }
+            if ((Get-ItemProperty -Path $rdp -Name fEnableWinStation).fEnableWinStation -ne 1) {
+              throw 'The RDP listener is still disabled.'
+            }
+            $msi = Join-Path $env:RUNNER_TEMP 'tailscale-stable.msi'
+            $stage = 'installing Tailscale'
+            # Match the MSI to the runner CPU: x64 -> amd64, ARM64 -> arm64
+            # (Win32_Processor Architecture: 9 = x64, 12 = ARM64, 0 = x86).
+            # Fall back to the x86 MSI, which also runs emulated on ARM64.
+            $procArch = (Get-CimInstance -ClassName Win32_Processor | Select-Object -First 1).Architecture
+            $archTag = switch ($procArch) { 12 { 'arm64' } 9 { 'amd64' } default { 'x86' } }
+            try {
+              Invoke-WebRequest -Uri "https://pkgs.tailscale.com/stable/tailscale-setup-latest-$archTag.msi" -OutFile $msi
+            } catch {
+              if ($archTag -eq 'amd64') { throw }
+              Write-Host "Tailscale $archTag MSI download failed; falling back to x86."
+              Invoke-WebRequest -Uri 'https://pkgs.tailscale.com/stable/tailscale-setup-latest-x86.msi' -OutFile $msi
+            }
+            $signature = Get-AuthenticodeSignature -FilePath $msi
+            if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'Tailscale') {
+              throw 'Tailscale MSI signature verification failed.'
+            }
+            $installer = Start-Process -FilePath msiexec.exe -ArgumentList @('/i', ('"' + $msi + '"'), '/quiet', '/norestart', 'TS_NOLAUNCH=1') -Wait -PassThru
+            Remove-Item -LiteralPath $msi -Force -ErrorAction SilentlyContinue
+            if ($installer.ExitCode -notin @(0,3010)) { throw 'Tailscale MSI installation failed.' }
+            $roots = @($env:ProgramFiles, [Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) | Where-Object { $_ }
+            $tailscale = $roots | ForEach-Object { Join-Path $_ 'Tailscale\tailscale.exe' } | Where-Object { Test-Path $_ } | Select-Object -First 1
+            if (-not $tailscale) { throw 'Tailscale CLI was not installed.' }
+            "AISTVM_TAILSCALE_EXE=$tailscale" >> $env:GITHUB_ENV
+            $stage = 'connecting Tailscale'
+            # TAILSCALE_AUTH_KEY must be a pre-tagged runner key (tag:vm).
+            # Avoid --advertise-tags: the auth key itself applies its configured tag.
+            $upArgs = @('up', '--unattended', "--auth-key=$env:TAILSCALE_AUTH_KEY",
+              '--accept-dns=false', '--accept-routes=false',
+              "--hostname=aistvm-win-$env:GITHUB_RUN_ID", '--timeout=90s')
+            $authOutput = & $tailscale @upArgs 2>&1
+            if ($LASTEXITCODE -ne 0) {
+              # Surface the Tailscale error without ever echoing the auth key.
+              $authDetail = ([string]($authOutput | Out-String)).Trim()
+              $authDetail = $authDetail.Replace($env:TAILSCALE_AUTH_KEY, '[redacted]')
+              if ($authDetail.Length -gt 500) { $authDetail = $authDetail.Substring(0, 500) }
+              throw "Tailscale authentication failed: $authDetail"
+            }
+            $authOutput = $null
+            $statusOutput = & $tailscale status --json 2>&1
+            if ($LASTEXITCODE -ne 0) { throw 'Tailscale status query failed.' }
+            $status = ($statusOutput | Out-String) | ConvertFrom-Json
+            if ($status.BackendState -ne 'Running') {
+              # Nói đúng việc phải làm thay vì "kiểm tra key".
+              $hint = switch ([string]$status.BackendState) {
+                'NeedsMachineAuth' { 'máy đang chờ duyệt: admin console > Machines > chọn máy > Approve, hoặc tạo auth key có tick Pre-approved' }
+                'NeedsLogin' { 'auth key đã hết lượt/hết hạn: tạo key mới có tick Reusable + Pre-approved' }
+                'Stopped' { 'tailscaled không chạy hoặc đã logout' }
+                default { 'kiểm tra auth key, hạn dùng key và ACL của tailnet' }
+              }
+              throw "Tailscale chưa Running ($($status.BackendState)): $hint"
+            }
+            $selfTags = (@($status.Self.Tags) | Where-Object { $_ }) -join ','
+            $requiredTags = @(([string]$env:AISTVM_TAILSCALE_TAGS -split ',') | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+            foreach ($requiredTag in $requiredTags) {
+              if (@($status.Self.Tags) -notcontains $requiredTag) {
+                throw "Tailscale node is missing required tag '$requiredTag'. Configure TAILSCALE_AUTH_KEY as a pre-tagged auth key for this tag."
+              }
+            }
+            if (-not $selfTags) { $selfTags = '(không thẻ)' }
+            Write-Host "Tailscale: $($status.Self.HostName) | tags=$selfTags | state=$($status.BackendState)"
+            $ip = $status.TailscaleIPs | Where-Object {
+              $address = $null
+              if ([System.Net.IPAddress]::TryParse($_, [ref]$address) -and $address.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork) {
+                $octets = $address.GetAddressBytes()
+                $octets[0] -eq 100 -and $octets[1] -ge 64 -and $octets[1] -le 127
+              }
+            } | Select-Object -First 1
+            if (-not $ip) { throw 'No valid Tailscale IPv4 address.' }
+            $stage = 'verifying RDP listener'
+            $listenDeadline = [DateTimeOffset]::UtcNow.AddSeconds(60)
+            while (-not (Get-NetTCPConnection -LocalPort 3389 -State Listen -ErrorAction SilentlyContinue)) {
+              if ([DateTimeOffset]::UtcNow -ge $listenDeadline) { throw 'RDP is not listening on TCP 3389.' }
+              Start-Sleep -Seconds 2
+            }
+            $readyAt = [DateTimeOffset]::UtcNow.ToString('o')
+            "ip=$ip" >> $env:GITHUB_OUTPUT
+            "ready_at=$readyAt" >> $env:GITHUB_OUTPUT
+            # Các step sau (vòng lặp gửi số liệu) cần IP tailnet; monitor chỉ nghe trên IP này.
+            "AISTVM_SESSION_IP=$ip" >> $env:GITHUB_ENV
+          } catch {
+            # PowerShell/native error records can contain arguments: never echo $_ raw.
+            # Redact known secrets, then print a safe first line so the run log
+            # explains which setup stage failed without exposing credentials.
+            $safeMessage = [string]$_.Exception.Message
+            foreach ($secret in @($password, $env:AISTVM_RDP_PASSWORD, $env:TAILSCALE_AUTH_KEY)) {
+              if ($secret) { $safeMessage = $safeMessage.Replace($secret, '[redacted]') }
+            }
+            if ([string]::IsNullOrWhiteSpace($safeMessage)) { $safeMessage = $_.Exception.GetType().Name }
+            Write-Host "Windows setup failed at '$stage': $safeMessage"
+            Write-Host 'Check the Tailscale auth key/device approval, the RDP password policy and the selected runner image.'
+            exit 1
+          } finally {
+            $password = $null
+            $securePassword = $null
+            $authOutput = $null
+            Remove-Item Env:AISTVM_RDP_PASSWORD -ErrorAction SilentlyContinue
+            Remove-Item Env:TAILSCALE_AUTH_KEY -ErrorAction SilentlyContinue
+          }
+      - name: Set wallpaper and desktop icons
+        timeout-minutes: 3
+        run: |
+          $ErrorActionPreference = 'Continue'
+          # Cho phép hiện hình nền trong phiên RDP
+          Set-ItemProperty 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services' -Name fNoRemoteDesktopWallpaper -Value 0 -Type DWord
+          $dir = 'C:\ProgramData\AISTVM'
+          New-Item -ItemType Directory -Path $dir -Force | Out-Null
+          icacls $dir /grant 'Users:(OI)(CI)R' | Out-Null
+          # Bot đẩy ảnh riêng (PNG gốc từ kho ảnh nền) vào repo phiên dưới tên
+          # wallpaper.png; thiếu thì tải từ AISTVM_WALLPAPER_URL, cuối cùng mới
+          # dùng ảnh mặc định của Windows.
+          $wall = Join-Path $dir 'wallpaper.jpg'
+          # PNG trước (không mất dữ liệu), rồi tới JPEG/BMP/WEBP
+          $wallPriority = @{ '.png' = 0; '.bmp' = 1; '.webp' = 2; '.jpg' = 3; '.jpeg' = 3 }
+          $repoWall = Get-ChildItem -Path $env:GITHUB_WORKSPACE -File -Filter 'wallpaper.*' -ErrorAction SilentlyContinue |
+            Where-Object { $wallPriority.ContainsKey($_.Extension.ToLower()) } |
+            Sort-Object @{ Expression = { $wallPriority[$_.Extension.ToLower()] } }, @{ Expression = { $_.Length }; Descending = $true } |
+            Select-Object -First 1
+          if ($repoWall) {
+            Copy-Item $repoWall.FullName (Join-Path $dir $repoWall.Name) -Force
+            Write-Host "Using $($repoWall.Name) from the session repository ($([int]($repoWall.Length / 1kb)) KB)."
+          } else {
+            try {
+              Invoke-WebRequest -Uri $env:AISTVM_WALLPAPER_URL -OutFile $wall -UserAgent 'Mozilla/5.0' -TimeoutSec 60 -ErrorAction Stop
+              $bytes = [IO.File]::ReadAllBytes($wall)
+              if ($bytes.Length -lt 3 -or $bytes[0] -ne 0xFF -or $bytes[1] -ne 0xD8) { throw 'Not a JPG file.' }
+              Write-Host 'Wallpaper downloaded from AISTVM_WALLPAPER_URL.'
+            } catch {
+              Write-Host "Wallpaper download failed: $($_.Exception.Message). Using built-in image."
+              Copy-Item "$env:WINDIR\Web\Wallpaper\Windows\img0.jpg" $wall -Force
+            }
+          }
+          Get-ChildItem -Path $dir -File -Filter 'wallpaper.*' |
+            ForEach-Object { icacls $_.FullName /grant 'Users:R' | Out-Null }
+          # Ghim ứng dụng lên taskbar (phải đặt trước lần đăng nhập đầu tiên)
+          $layout = "$dir\taskbar.xml"
+          $layoutXml = @'
+          <?xml version="1.0" encoding="utf-8"?>
+          <LayoutModificationTemplate
+              xmlns="http://schemas.microsoft.com/Start/2014/LayoutModification"
+              xmlns:defaultlayout="http://schemas.microsoft.com/Start/2014/FullDefaultLayout"
+              xmlns:start="http://schemas.microsoft.com/Start/2014/StartLayout"
+              xmlns:taskbar="http://schemas.microsoft.com/Start/2014/TaskbarLayout"
+              Version="1">
+            <CustomTaskbarLayoutCollection PinListPlacement="Replace">
+              <defaultlayout:TaskbarLayout>
+                <taskbar:TaskbarPinList>
+                  <taskbar:DesktopApp DesktopApplicationID="Microsoft.Windows.Explorer" />
+                  <taskbar:DesktopApp DesktopApplicationLinkPath="%ALLUSERSPROFILE%\Microsoft\Windows\Start Menu\Programs\Google Chrome.lnk" />
+                  <taskbar:UWA AppUserModelID="Microsoft.WindowsTerminal_8wekyb3d8bbwe!App" />
+                  <taskbar:DesktopApp DesktopApplicationLinkPath="%APPDATA%\Microsoft\Windows\Start Menu\Programs\Accessories\Notepad.lnk" />
+                </taskbar:TaskbarPinList>
+              </defaultlayout:TaskbarLayout>
+            </CustomTaskbarLayoutCollection>
+          </LayoutModificationTemplate>
+          '@
+          $layoutXml | Set-Content -Path $layout -Encoding UTF8
+          $explorerPolicy = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Explorer'
+          if (-not (Test-Path $explorerPolicy)) { New-Item -Path $explorerPolicy -Force | Out-Null }
+          Set-ItemProperty $explorerPolicy -Name StartLayoutFile -Value $layout -Type ExpandString
+          Set-ItemProperty $explorerPolicy -Name LockedStartLayout -Value 1 -Type DWord
+          $script = "$dir\desktop.ps1"
+          @'
+          # Chờ Explorer của phiên RDP sẵn sàng rồi mới đặt hình nền, nếu không
+          # thay đổi sẽ bị phiên đăng nhập ghi đè.
+          $deadline = (Get-Date).AddSeconds(120)
+          while (-not (Get-Process -Name explorer -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) {
+            Start-Sleep -Seconds 3
+          }
+          Start-Sleep -Seconds 3
+          # Ẩn hết icon desktop: xoá shortcut ứng dụng và tắt "Show desktop icons".
+          $desks = "$env:PUBLIC\Desktop", [Environment]::GetFolderPath('Desktop')
+          Get-ChildItem $desks -File -Force -ErrorAction SilentlyContinue |
+            Where-Object { $_.Extension -in '.lnk','.url' } |
+            Remove-Item -Force -ErrorAction SilentlyContinue
+          $adv = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
+          if (-not (Test-Path $adv)) { New-Item $adv -Force | Out-Null }
+          $hideBefore = (Get-ItemProperty $adv -Name HideIcons -ErrorAction SilentlyContinue).HideIcons
+          if ($hideBefore -ne 1) {
+            Set-ItemProperty $adv -Name HideIcons -Value 1 -Type DWord
+            # Explorer đang chạy chưa đọc giá trị mới: khởi động lại để áp dụng ngay.
+            Get-Process explorer -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 2
+            if (-not (Get-Process explorer -ErrorAction SilentlyContinue)) { Start-Process explorer.exe }
+            Start-Sleep -Seconds 3
+          }
+          # Ẩn Thùng rác (kể cả nếu sau này người dùng bật lại icon desktop)
+          $k = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\HideDesktopIcons\NewStartPanel'
+          if (-not (Test-Path $k)) { New-Item $k -Force | Out-Null }
+          Set-ItemProperty $k -Name '{645FF040-5081-101B-9F08-00AA002F954E}' -Value 1 -Type DWord
+          # Đặt hình nền (kiểu Fill) — thử lại một lần nếu lần đầu bị bỏ qua
+          $deskPriority = @{ '.png' = 0; '.bmp' = 1; '.webp' = 2; '.jpg' = 3; '.jpeg' = 3 }
+          $img = Get-ChildItem 'C:\ProgramData\AISTVM' -File -Filter 'wallpaper.*' -ErrorAction SilentlyContinue |
+            Where-Object { $deskPriority.ContainsKey($_.Extension.ToLower()) } |
+            Sort-Object @{ Expression = { $deskPriority[$_.Extension.ToLower()] } }, @{ Expression = { $_.Length }; Descending = $true } |
+            Select-Object -First 1
+          if ($img) {
+            Set-ItemProperty 'HKCU:\Control Panel\Desktop' -Name Wallpaper -Value $img.FullName
+            Set-ItemProperty 'HKCU:\Control Panel\Desktop' -Name WallpaperStyle -Value '10'
+            Set-ItemProperty 'HKCU:\Control Panel\Desktop' -Name TileWallpaper -Value '0'
+            Set-ItemProperty 'HKCU:\Control Panel\Desktop' -Name JPEGImportQuality -Value 100 -Type DWord
+            $api = Add-Type -Name Wp -Namespace Win32 -PassThru -MemberDefinition '[DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern bool SystemParametersInfo(int a, int b, string c, int d);'
+            # Explorer đôi khi ghi đè ngay sau khi phiên RDP mở, nên áp lại vài lần.
+            $applied = $false
+            for ($attempt = 1; $attempt -le 3; $attempt++) {
+              if ($api::SystemParametersInfo(20, 0, $img.FullName, 3)) { $applied = $true }
+              Start-Sleep -Seconds 5
+            }
+            "$(Get-Date -Format o) wallpaper=$($img.Name) applied=$applied" |
+              Add-Content -Path 'C:\ProgramData\AISTVM\desktop.log' -ErrorAction SilentlyContinue
+          }
+          Unregister-ScheduledTask -TaskName 'AISTVM-Desktop' -Confirm:$false -ErrorAction SilentlyContinue
+          # Dọn toàn bộ script tạm sau khi cấu hình desktop xong.
+          foreach ($leftover in @('C:\ProgramData\AISTVM\prepare-profile.ps1', 'C:\ProgramData\AISTVM\setup.json')) {
+            for ($attempt = 0; $attempt -lt 8 -and (Test-Path -LiteralPath $leftover); $attempt++) {
+              Remove-Item -LiteralPath $leftover -Force -ErrorAction SilentlyContinue
+              if (Test-Path -LiteralPath $leftover) { Start-Sleep -Milliseconds 300 }
+            }
+          }
+          $selfPath = $PSCommandPath
+          for ($attempt = 0; $attempt -lt 10 -and (Test-Path -LiteralPath $selfPath); $attempt++) {
+            Remove-Item -LiteralPath $selfPath -Force -ErrorAction SilentlyContinue
+            if (Test-Path -LiteralPath $selfPath) { Start-Sleep -Milliseconds 300 }
+          }
+          $leftoverTargets = @('C:\ProgramData\AISTVM\prepare-profile.ps1', 'C:\ProgramData\AISTVM\setup.json', $selfPath)
+          $pendingCleanup = @($leftoverTargets | Where-Object { Test-Path -LiteralPath $_ })
+          if ($pendingCleanup.Count -gt 0) {
+            $quotedTargets = ($pendingCleanup | ForEach-Object { "'$_'" }) -join ','
+            $cleanupCode = "Start-Sleep -Seconds 2; `$paths = @($quotedTargets); foreach (`$p in `$paths) { for (`$i = 0; `$i -lt 10; `$i++) { if (-not (Test-Path -LiteralPath `$p)) { break }; Remove-Item -LiteralPath `$p -Recurse -Force -ErrorAction SilentlyContinue; if (-not (Test-Path -LiteralPath `$p)) { break }; Start-Sleep -Milliseconds 500 } }"
+            $encodedCleanup = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($cleanupCode))
+            Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') -ArgumentList "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -EncodedCommand $encodedCleanup" -WindowStyle Hidden
+          }
+          '@ | Set-Content -Path $script -Encoding UTF8
+          $a = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File $script"
+          $t = New-ScheduledTaskTrigger -AtLogOn -User $env:AISTVM_USERNAME
+          $p = New-ScheduledTaskPrincipal -UserId $env:AISTVM_USERNAME -LogonType Interactive -RunLevel Highest
+          Register-ScheduledTask -TaskName 'AISTVM-Desktop' -Action $a -Trigger $t -Principal $p -Force | Out-Null
+
+      - name: Prepare the RDP profile (wallpaper + ẩn icon)
+        timeout-minutes: 6
+        env:
+          # Bí mật chỉ dùng để tạo task chạy ngay dưới tài khoản RDP; không in ra log.
+          AISTVM_RDP_PASSWORD: ${{ secrets.AISTVM_RDP_PASSWORD }}
+          AISTVM_BOT_URL: ${{ secrets.AISTVM_BOT_URL }}
+          AISTVM_REPORT_KEY: ${{ secrets.AISTVM_REPORT_KEY }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          # Server 2022 không có Microsoft Store và Smooth: chỉ đặt hình nền và ẩn
+          # icon desktop ngay trong profile RDP trước lần đăng nhập đầu tiên.
+          $rdpUser = $env:AISTVM_USERNAME
+          $dir = 'C:\ProgramData\AISTVM'
+          New-Item -ItemType Directory -Path $dir -Force | Out-Null
+          icacls $dir /grant 'Users:(OI)(CI)R' | Out-Null
+          $statusPath = Join-Path $dir 'setup.json'
+          Remove-Item $statusPath -Force -ErrorAction SilentlyContinue
+          $wallPriority = @{ '.png' = 0; '.bmp' = 1; '.webp' = 2; '.jpg' = 3; '.jpeg' = 3 }
+          $wall = Get-ChildItem -Path $dir -File -Filter 'wallpaper.*' -ErrorAction SilentlyContinue |
+            Where-Object { $wallPriority.ContainsKey($_.Extension.ToLower()) } |
+            Sort-Object @{ Expression = { $wallPriority[$_.Extension.ToLower()] } }, @{ Expression = { $_.Length }; Descending = $true } |
+            Select-Object -First 1
+          $script = Join-Path $dir 'prepare-profile.ps1'
+          $body = @"
+          `$ErrorActionPreference = 'Continue'
+          `$result = [ordered]@{ store = `$false; wallpaper = `$false; error = '' }
+          try {
+            if ('$wall') {
+              `$desk = 'HKCU:\Control Panel\Desktop'
+              if (-not (Test-Path `$desk)) { New-Item `$desk -Force | Out-Null }
+              Set-ItemProperty `$desk -Name Wallpaper -Value '$wall' -Type String
+              Set-ItemProperty `$desk -Name WallpaperStyle -Value '10' -Type String
+              Set-ItemProperty `$desk -Name TileWallpaper -Value '0' -Type String
+              Set-ItemProperty `$desk -Name JPEGImportQuality -Value 100 -Type DWord
+              `$result.wallpaper = `$true
+              `$result | Add-Member -NotePropertyName wallpaper_name -NotePropertyValue '$($wall.Name)'
+            }
+          } catch {
+            `$result.error = (`$result.error + ' Wallpaper: ' + `$_.Exception.Message).Trim()
+          }
+          try {
+            `$adv = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
+            if (-not (Test-Path `$adv)) { New-Item `$adv -Force | Out-Null }
+            Set-ItemProperty `$adv -Name HideIcons -Value 1 -Type DWord
+          } catch {
+            `$result.error = (`$result.error + ' HideIcons: ' + `$_.Exception.Message).Trim()
+          }
+          `$result | ConvertTo-Json -Compress | Set-Content -Path '$statusPath' -Encoding UTF8
+          "@
+          Set-Content -Path $script -Value $body -Encoding UTF8
+          $pwsh = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
+          $action = New-ScheduledTaskAction -Execute $pwsh -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$script`""
+          $registered = $false
+          try {
+            Register-ScheduledTask -TaskName 'AISTVM-PrepareProfile' -Action $action `
+              -User $rdpUser -Password $env:AISTVM_RDP_PASSWORD -RunLevel Highest -Force -ErrorAction Stop | Out-Null
+            Start-ScheduledTask -TaskName 'AISTVM-PrepareProfile' -ErrorAction Stop
+            $registered = $true
+            $deadline = [DateTimeOffset]::UtcNow.AddSeconds(240)
+            while (-not (Test-Path $statusPath) -and [DateTimeOffset]::UtcNow -lt $deadline) {
+              $info = Get-ScheduledTaskInfo -TaskName 'AISTVM-PrepareProfile' -ErrorAction SilentlyContinue
+              if ($info -and $info.LastTaskResult -ne 267009 -and $info.LastTaskResult -ne 0 -and -not (Test-Path $statusPath)) {
+                Start-Sleep -Seconds 5
+                if (-not (Test-Path $statusPath)) { break }
+              }
+              Start-Sleep -Seconds 3
+            }
+            Write-Host "Prepare task result: $((Get-ScheduledTaskInfo -TaskName 'AISTVM-PrepareProfile' -ErrorAction SilentlyContinue).LastTaskResult)"
+          } catch {
+            Write-Host "WARNING: could not run the prepare task as $rdpUser : $($_.Exception.Message)"
+          } finally {
+            Unregister-ScheduledTask -TaskName 'AISTVM-PrepareProfile' -Confirm:$false -ErrorAction SilentlyContinue
+          }
+          $setup = [ordered]@{ wallpaper = $false; store = $false }
+          if (Test-Path $statusPath) {
+            try { $setup = Get-Content $statusPath -Raw | ConvertFrom-Json } catch { }
+          } else {
+            $setup.error = if ($registered) { 'prepare task did not report back' } else { 'prepare task could not start' }
+          }
+          $setup | Add-Member -NotePropertyName store -NotePropertyValue $false -Force
+          $summary = "wallpaper=$($setup.wallpaper) store=false (Server 2022 không có Store/Smooth)"
+          if ($setup.error) { $summary += " error=$($setup.error)" }
+          Write-Host "Desktop setup: $summary"
+          if ($env:AISTVM_BOT_URL -and $env:AISTVM_REPORT_KEY) {
+            try {
+              $payload = @{ run_id = $env:GITHUB_RUN_ID; setup = $setup } | ConvertTo-Json -Depth 4 -Compress
+              Invoke-RestMethod -Uri "$($env:AISTVM_BOT_URL)/api/metrics" -Method Post -TimeoutSec 10 `
+                -Headers @{ 'X-AISTVM-Key' = $env:AISTVM_REPORT_KEY } -ContentType 'application/json' -Body $payload | Out-Null
+              Write-Host 'Desktop setup reported to the bot.'
+            } catch { Write-Host "Desktop setup report skipped: $($_.Exception.Message)" }
+          }
+          Remove-Item -LiteralPath $script -Force -ErrorAction SilentlyContinue
+          Remove-Item -LiteralPath $statusPath -Force -ErrorAction SilentlyContinue
+          Remove-Item Env:AISTVM_RDP_PASSWORD -ErrorAction SilentlyContinue
+
+      - name: Start lightweight system monitor
+        timeout-minutes: 3
+        env:
+          AISTVM_MONITOR_IP: ${{ steps.prepare.outputs.ip }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $process = $null
+          try {
+            $cscCandidates = @(
+              (Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'),
+              (Join-Path $env:WINDIR 'Microsoft.NET\Framework\v4.0.30319\csc.exe')
+            )
+            $csc = $cscCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+            if (-not $csc) { throw 'The .NET Framework C# compiler was not found.' }
+            $source = Join-Path $env:GITHUB_WORKSPACE 'aistvm-monitor.cs'
+            if (-not (Test-Path $source)) { throw 'The monitor agent source is missing.' }
+            $exe = Join-Path $env:RUNNER_TEMP 'aistvm-monitor.exe'
+            & $csc /nologo /target:exe /optimize+ "/out:$exe" $source
+            if ($LASTEXITCODE -ne 0 -or -not (Test-Path $exe)) { throw 'The monitor agent did not compile.' }
+            $process = Start-Process -FilePath $exe -ArgumentList @($env:AISTVM_MONITOR_IP, $env:AISTVM_MONITOR_PORT) -WindowStyle Hidden -PassThru
+            $deadline = [DateTimeOffset]::UtcNow.AddSeconds(30)
+            while ($true) {
+              try {
+                $response = Invoke-WebRequest -Uri "http://$($env:AISTVM_MONITOR_IP):$($env:AISTVM_MONITOR_PORT)/metrics" -UseBasicParsing -TimeoutSec 3
+                if ($response.StatusCode -eq 200) { break }
+              } catch { }
+              if ($process.HasExited) { throw "The monitor agent exited with code $($process.ExitCode)." }
+              if ([DateTimeOffset]::UtcNow -ge $deadline) { throw 'The monitor health check timed out.' }
+              Start-Sleep -Seconds 1
+            }
+            "AISTVM_MONITOR_PID=$($process.Id)" >> $env:GITHUB_ENV
+            Write-Host 'Lightweight monitor endpoint is healthy on the Tailscale interface.'
+          } catch {
+            Write-Host "System monitor start failed: $($_.Exception.Message)"
+            if ($process -and -not $process.HasExited) { Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue }
+            exit 1
+          }
+      - name: "Windows ready | ${{ steps.prepare.outputs.ip }} | ${{ steps.prepare.outputs.ready_at }}"
+        id: readiness
+        env:
+          AISTVM_READY_AT: ${{ steps.prepare.outputs.ready_at }}
+          AISTVM_READY_IP: ${{ steps.prepare.outputs.ip }}
+          AISTVM_BOT_URL: ${{ secrets.AISTVM_BOT_URL }}
+          AISTVM_REPORT_KEY: ${{ secrets.AISTVM_REPORT_KEY }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          try {
+            $statusOutput = & $env:AISTVM_TAILSCALE_EXE status --json 2>&1
+            if ($LASTEXITCODE -ne 0) { throw 'Status failed.' }
+            $status = ($statusOutput | Out-String) | ConvertFrom-Json
+            if ($status.BackendState -ne 'Running' -or $status.TailscaleIPs -notcontains $env:AISTVM_READY_IP) { throw 'Not connected.' }
+            if (-not (Get-NetTCPConnection -LocalPort 3389 -State Listen -ErrorAction SilentlyContinue)) { throw 'RDP not listening.' }
+            try {
+              $monitor = Invoke-RestMethod -Uri "http://$($env:AISTVM_READY_IP):$($env:AISTVM_MONITOR_PORT)/metrics" -TimeoutSec 5
+              foreach ($field in @('cpu_percent','ram_used_gb','ram_total_gb','ram_percent','disk_free_gb','disk_total_gb','disk_percent','timestamp')) {
+                if ($null -eq $monitor.$field) { throw 'Monitor response is missing a required field.' }
+              }
+            } catch {
+              Write-Host 'System monitor endpoint is not healthy.'
+              throw
+            }
+            $readyAt = [DateTimeOffset]::Parse($env:AISTVM_READY_AT)
+            $requestedDeadline = $readyAt.AddMinutes([int]$env:AISTVM_DURATION_MINUTES)
+            $jobDeadline = [DateTimeOffset]::Parse($env:AISTVM_JOB_DEADLINE)
+            $deadline = if ($requestedDeadline -lt $jobDeadline) { $requestedDeadline } else { $jobDeadline }
+            if ($deadline -le [DateTimeOffset]::UtcNow) { throw 'Job deadline reached during setup.' }
+            "AISTVM_SESSION_DEADLINE=$($deadline.ToString('o'))" >> $env:GITHUB_ENV
+            if ($env:AISTVM_BOT_URL -and $env:AISTVM_REPORT_KEY) {
+              try {
+                $readyMetrics = Invoke-RestMethod -Uri "http://$($env:AISTVM_READY_IP):$($env:AISTVM_MONITOR_PORT)/metrics" -TimeoutSec 5
+                $readyBody = @{ run_id = $env:GITHUB_RUN_ID; metrics = $readyMetrics } | ConvertTo-Json -Depth 4 -Compress
+                Invoke-RestMethod -Uri "$($env:AISTVM_BOT_URL)/api/metrics" -Method Post -TimeoutSec 10 `
+                  -Headers @{ 'X-AISTVM-Key' = $env:AISTVM_REPORT_KEY } -ContentType 'application/json' -Body $readyBody | Out-Null
+              } catch { Write-Host "Ready metrics report skipped: $($_.Exception.Message)" }
+            }
+            Write-Host 'Private RDP listener and Tailscale Running state verified.'
+          } catch { Write-Host 'Windows readiness verification failed.'; exit 1 }
+      - name: Remove all temporary workflow sources after startup
+        if: ${{ success() }}
+        env:
+          # AISTVM_WORKFLOW_CLEANUP_TOKEN should be a classic PAT with repo +
+          # workflow scopes, or a fine-grained token with Contents: write and
+          # Workflows: write. github.token is only a best-effort fallback.
+          AISTVM_GITHUB_TOKEN: ${{ secrets.AISTVM_WORKFLOW_CLEANUP_TOKEN || github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Remove-GitHubFile([string]$uri, [string]$sha, [string]$message) {
+            if (-not $sha) { return }
+            $body = @{ message = $message; sha = $sha; branch = $env:GITHUB_REF_NAME } | ConvertTo-Json -Compress
+            Invoke-RestMethod -Uri $uri -Headers $headers -Method Delete -Body $body -ContentType 'application/json' | Out-Null
+          }
+          try {
+            $headers = @{
+              Accept = 'application/vnd.github+json'
+              Authorization = "Bearer $env:AISTVM_GITHUB_TOKEN"
+              'X-GitHub-Api-Version' = '2022-11-28'
+            }
+            $base = "https://api.github.com/repos/$env:GITHUB_REPOSITORY/contents"
+            $workflowDir = "$base/.github/workflows?ref=$([uri]::EscapeDataString($env:GITHUB_REF_NAME))"
+            $workflowFiles = @(Invoke-RestMethod -Uri $workflowDir -Headers $headers -Method Get)
+            foreach ($file in $workflowFiles) {
+              if ($file.type -eq 'file' -and $file.sha) {
+                Remove-GitHubFile $file.url $file.sha 'Remove temporary AISTVM workflow source after startup'
+              }
+            }
+            $monitorUri = "$base/aistvm-monitor.cs?ref=$([uri]::EscapeDataString($env:GITHUB_REF_NAME))"
+            try {
+              $monitorFile = Invoke-RestMethod -Uri $monitorUri -Headers $headers -Method Get
+              Remove-GitHubFile $monitorFile.url $monitorFile.sha 'Remove temporary AISTVM monitor source after startup'
+            } catch {
+              if ($_.Exception.Response.StatusCode.value__ -ne 404) { throw }
+            }
+            Write-Host 'Temporary setup files removed after startup.'
+          } catch {
+            Write-Host 'Source cleanup was not permitted; configure AISTVM_WORKFLOW_CLEANUP_TOKEN with repo/workflow write access.'
+          } finally {
+            Remove-Item Env:AISTVM_GITHUB_TOKEN -ErrorAction SilentlyContinue
+          }
+          # Xoá luôn bản checkout cục bộ (workflow, wallpaper, monitor,
+          # .git) để không còn source/code sót trên ổ C:/D:. Giữ lại thư mục làm việc
+          # rỗng để các bước sau không bị lỗi đường dẫn hiện tại.
+          try {
+            $ws = $env:GITHUB_WORKSPACE
+            if ($ws -and (Test-Path -LiteralPath $ws)) {
+              if ($env:RUNNER_TEMP -and (Test-Path -LiteralPath $env:RUNNER_TEMP)) {
+                Set-Location -LiteralPath $env:RUNNER_TEMP
+              }
+              Get-ChildItem -LiteralPath $ws -Force -ErrorAction SilentlyContinue |
+                Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+              Write-Host 'Local workflow workspace sources removed.'
+            }
+          } catch {
+            Write-Host "Local workspace cleanup warning: $($_.Exception.Message)"
+          }
+          # Xoá nốt các file script/bộ cài tạm không cần cho lần đăng nhập đầu tiên.
+          $setupResidue = @(
+            'C:\ProgramData\AISTVM\prepare-profile.ps1',
+            'C:\ProgramData\AISTVM\setup.json'
+          )
+          if ($env:RUNNER_TEMP) {
+            $setupResidue += @(
+              (Join-Path $env:RUNNER_TEMP 'aistvm-store.ps1'),
+              (Join-Path $env:RUNNER_TEMP 'tailscale-stable.msi')
+            )
+          }
+          foreach ($item in $setupResidue) {
+            if (Test-Path -LiteralPath $item) {
+              Remove-Item -LiteralPath $item -Recurse -Force -ErrorAction SilentlyContinue
+            }
+          }
+          Write-Host 'Temporary setup/run files removed after startup.'
+      - name: Bounded development/debug session
+        env:
+          # Bot nhận số liệu để tag người dùng trong nhóm khi CPU/RAM/Disk chạm ngưỡng.
+          # Cả hai secret do bot đặt vào repo phiên; thiếu thì bỏ qua, không làm hỏng phiên.
+          AISTVM_BOT_URL: ${{ secrets.AISTVM_BOT_URL }}
+          AISTVM_REPORT_KEY: ${{ secrets.AISTVM_REPORT_KEY }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Send-AistvmMetrics {
+            if (-not $env:AISTVM_BOT_URL -or -not $env:AISTVM_REPORT_KEY) { return }
+            try {
+              $metrics = Invoke-RestMethod -Uri "http://$($env:AISTVM_SESSION_IP):$($env:AISTVM_MONITOR_PORT)/metrics" -TimeoutSec 5
+              $body = @{ run_id = $env:GITHUB_RUN_ID; metrics = $metrics } | ConvertTo-Json -Depth 4 -Compress
+              Invoke-RestMethod -Uri "$($env:AISTVM_BOT_URL)/api/metrics" -Method Post -TimeoutSec 10 `
+                -Headers @{ 'X-AISTVM-Key' = $env:AISTVM_REPORT_KEY } -ContentType 'application/json' -Body $body | Out-Null
+            } catch {
+              Write-Host "Metrics report skipped: $($_.Exception.Message)"
+            }
+          }
+          try {
+            $deadline = [DateTimeOffset]::Parse($env:AISTVM_SESSION_DEADLINE)
+            while ([DateTimeOffset]::UtcNow -lt $deadline) {
+              $remaining = [Math]::Ceiling(($deadline - [DateTimeOffset]::UtcNow).TotalSeconds)
+              Write-Host "Development/debug heartbeat; $remaining seconds remain. No automatic renewal."
+              Send-AistvmMetrics
+              Start-Sleep -Seconds ([Math]::Min(60, [Math]::Max(1, $remaining)))
+              $statusOutput = & $env:AISTVM_TAILSCALE_EXE status --json 2>&1
+              if ($LASTEXITCODE -ne 0) { throw 'Tailscale status failed.' }
+              $status = ($statusOutput | Out-String) | ConvertFrom-Json
+              if ($status.BackendState -ne 'Running') { throw 'Tailscale disconnected.' }
+              if (-not (Get-NetTCPConnection -LocalPort 3389 -State Listen -ErrorAction SilentlyContinue)) { throw 'RDP listener stopped.' }
+              if ($env:AISTVM_MONITOR_PID -and -not (Get-Process -Id ([int]$env:AISTVM_MONITOR_PID) -ErrorAction SilentlyContinue)) { throw 'System monitor stopped.' }
+            }
+          } catch { Write-Host 'The bounded Windows session stopped unexpectedly.'; exit 1 }
+      - name: Cleanup Windows session
+        if: ${{ always() }}
+        timeout-minutes: 2
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cleanupFailed = $false
+          # Each cleanup action is independent; a failed logout must not skip account removal.
+          try {
+            if ($env:AISTVM_MONITOR_PID) {
+              $monitor = Get-Process -Id ([int]$env:AISTVM_MONITOR_PID) -ErrorAction SilentlyContinue
+              if ($monitor) { Stop-Process -Id $monitor.Id -Force }
+            }
+          } catch { $cleanupFailed = $true }
+          try {
+            foreach ($taskName in @('AISTVM-Desktop', 'AISTVM-PrepareProfile', 'AISTVM-RegisterStore')) {
+              Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
+            }
+            for ($attempt = 0; $attempt -lt 8 -and (Test-Path -LiteralPath 'C:\ProgramData\AISTVM'); $attempt++) {
+              Remove-Item -LiteralPath 'C:\ProgramData\AISTVM' -Recurse -Force -ErrorAction SilentlyContinue
+              if (Test-Path -LiteralPath 'C:\ProgramData\AISTVM') { Start-Sleep -Milliseconds 500 }
+            }
+            $tempFiles = @()
+            if ($env:RUNNER_TEMP) {
+              $tempFiles += @(
+                (Join-Path $env:RUNNER_TEMP 'aistvm-monitor.exe'),
+                (Join-Path $env:RUNNER_TEMP 'aistvm-store.ps1'),
+                (Join-Path $env:RUNNER_TEMP 'tailscale-stable.msi')
+              )
+            }
+            foreach ($item in $tempFiles) {
+              for ($attempt = 0; $attempt -lt 8 -and (Test-Path -LiteralPath $item); $attempt++) {
+                Remove-Item -LiteralPath $item -Recurse -Force -ErrorAction SilentlyContinue
+                if (Test-Path -LiteralPath $item) { Start-Sleep -Milliseconds 500 }
+              }
+            }
+          } catch { $cleanupFailed = $true }
+          try {
+            $roots = @($env:ProgramFiles, [Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) | Where-Object { $_ }
+            $tailscale = $roots | ForEach-Object { Join-Path $_ 'Tailscale\tailscale.exe' } | Where-Object { Test-Path $_ } | Select-Object -First 1
+            if ($tailscale) {
+              $logoutOutput = & $tailscale logout 2>&1
+              if ($LASTEXITCODE -ne 0) { $cleanupFailed = $true }
+              $logoutOutput = $null
+            }
+          } catch { $cleanupFailed = $true }
+          try {
+            Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server' -Name fDenyTSConnections -Value 1
+            Stop-Service -Name TermService -Force -ErrorAction SilentlyContinue
+            Get-NetFirewallRule -Name 'AISTVM-RDP-Tailscale' -ErrorAction SilentlyContinue | Disable-NetFirewallRule
+            Get-NetFirewallRule -Name 'AISTVM-RDP-UDP' -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+            Get-NetFirewallRule -Name 'AISTVM-Monitor-Tailscale' -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+          } catch { $cleanupFailed = $true }
+          try {
+            if ($env:AISTVM_CREATED_USER -and (Get-LocalUser -Name $env:AISTVM_CREATED_USER -ErrorAction SilentlyContinue)) {
+              Disable-LocalUser -Name $env:AISTVM_CREATED_USER
+            }
+          } catch { $cleanupFailed = $true }
+          try {
+            if ($env:AISTVM_CREATED_USER -and (Get-LocalUser -Name $env:AISTVM_CREATED_USER -ErrorAction SilentlyContinue)) {
+              Remove-LocalUser -Name $env:AISTVM_CREATED_USER
+            }
+          } catch { $cleanupFailed = $true }
+          if ($cleanupFailed) { Write-Host 'Cleanup incomplete; GitHub will discard this hosted runner. Check the Tailscale device list.'; exit 1 }
+          Write-Host 'Tailscale logged out and the temporary Windows account removed.'
